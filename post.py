@@ -1,10 +1,18 @@
-"""schedule.json에서 게시 시간이 된 게시물을 인스타그램에 캐러셀로 올린다.
+"""schedule.json에서 게시 시간이 된 게시물을 인스타그램(캐러셀)과 스레드에 올린다.
 
 환경 변수
-  IG_TOKEN     인스타그램 로그인 API 장기 액세스 토큰 (GitHub Secret)
-  IG_USER_ID   인스타 프로페셔널 계정 ID (GitHub Secret)
-  IMAGE_BASE   이미지 공개 URL 앞부분 (예: https://raw.githubusercontent.com/<user>/<repo>/main/cards/)
-  DRY_RUN=1    실제 게시 없이 무엇을 올릴지만 출력
+  IG_TOKEN       인스타그램 로그인 API 장기 액세스 토큰 (GitHub Secret)
+  IG_USER_ID     인스타 프로페셔널 계정 ID (GitHub Secret)
+  THREADS_TOKEN  스레드 장기 액세스 토큰 (GitHub Secret, 없으면 스레드는 건너뜀)
+  IMAGE_BASE     이미지 공개 URL 앞부분 (예: https://raw.githubusercontent.com/<user>/<repo>/main/cards/)
+  DRY_RUN=1      실제 게시 없이 무엇을 올릴지만 출력
+  CHECK=1        게시 없이 연결만 점검
+
+스레드 글은 schedule.json 항목에 "threads" 를 넣으면 같이 올라간다.
+  "threads": {"text": "500자 이내 글", "images": [1]}
+  - images: 붙일 카드 번호(1부터). 생략하면 글만, 2장 이상이면 캐러셀
+  - publish_at: 생략하면 인스타와 같은 시간
+  - 올린 기록은 posted.json 에 "<id>@threads" 로 남는다
 """
 import json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone, timedelta
@@ -13,15 +21,16 @@ KST = timezone(timedelta(hours=9))
 # 인스타 로그인 토큰(IG...)은 graph.instagram.com, 페이스북 쪽 토큰(EA...)은 graph.facebook.com
 _HOST = "https://graph.instagram.com/" if os.environ.get("IG_TOKEN", "").startswith("IG") else "https://graph.facebook.com/"
 API = _HOST + os.environ.get("GRAPH_VERSION", "v24.0")
+TH_HOST = "https://graph.threads.net"
+TH_API = TH_HOST + "/v1.0"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SCHEDULE = os.path.join(ROOT, "schedule.json")
 POSTED = os.path.join(ROOT, "posted.json")
 
 
-def call(method, path, **params):
-    params["access_token"] = os.environ["IG_TOKEN"]
+def _request(method, url, token, params):
+    params = dict(params, access_token=token)
     data = urllib.parse.urlencode(params).encode()
-    url = f"{API}/{path}"
     if method == "GET":
         req = urllib.request.Request(url + "?" + data.decode())
     else:
@@ -30,7 +39,16 @@ def call(method, path, **params):
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
+        path = url.split("/", 3)[-1]
         raise RuntimeError(f"{method} {path} 실패: {e.code} {e.read().decode()[:500]}")
+
+
+def call(method, path, **params):
+    return _request(method, f"{API}/{path}", os.environ["IG_TOKEN"], params)
+
+
+def th_call(method, path, **params):
+    return _request(method, f"{TH_API}/{path}", os.environ["THREADS_TOKEN"], params)
 
 
 def wait_ready(container_id):
@@ -42,6 +60,18 @@ def wait_ready(container_id):
             raise RuntimeError(f"컨테이너 {container_id} 상태 {s}")
         time.sleep(5)
     raise RuntimeError(f"컨테이너 {container_id} 준비 시간 초과")
+
+
+def th_wait_ready(container_id):
+    for _ in range(30):
+        r = th_call("GET", container_id, fields="status,error_message")
+        s = r.get("status")
+        if s == "FINISHED":
+            return
+        if s in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"스레드 컨테이너 {container_id} 상태 {s} {r.get('error_message', '')}")
+        time.sleep(5)
+    raise RuntimeError(f"스레드 컨테이너 {container_id} 준비 시간 초과")
 
 
 def images_of(post):
@@ -64,15 +94,61 @@ def publish(post, user_id, base):
     return call("POST", f"{user_id}/media_publish", creation_id=parent["id"])["id"]
 
 
+def th_images(post):
+    all_imgs = images_of(post)
+    return [all_imgs[n - 1] for n in post["threads"].get("images", []) if 1 <= n <= len(all_imgs)]
+
+
+def th_publish(post, base):
+    th = post["threads"]
+    text = th["text"]
+    if len(text) > 500:
+        raise RuntimeError(f"스레드 글이 500자를 넘음 ({len(text)}자)")
+    imgs = th_images(post)
+    if not imgs:
+        c = th_call("POST", "me/threads", media_type="TEXT", text=text)
+    elif len(imgs) == 1:
+        c = th_call("POST", "me/threads", media_type="IMAGE", image_url=base + imgs[0], text=text)
+    else:
+        children = [th_call("POST", "me/threads", media_type="IMAGE", image_url=base + i,
+                            is_carousel_item="true")["id"] for i in imgs]
+        for ch in children:
+            th_wait_ready(ch)
+        c = th_call("POST", "me/threads", media_type="CAROUSEL", children=",".join(children), text=text)
+    th_wait_ready(c["id"])
+    return th_call("POST", "me/threads_publish", creation_id=c["id"])["id"]
+
+
+def th_refresh():
+    """장기 토큰은 60일 동안 안 쓰면 만료 → 게시할 때마다 연장 (실패해도 게시에는 영향 없음)"""
+    try:
+        _request("GET", f"{TH_HOST}/refresh_access_token", os.environ["THREADS_TOKEN"],
+                 {"grant_type": "th_refresh_token"})
+        print("스레드 토큰 연장: OK")
+    except Exception as e:
+        print("스레드 토큰 연장 실패(게시에는 영향 없음):", e)
+
+
 def check():
-    """게시하지 않고 연결만 확인: 계정 조회 + 첫 이미지로 컨테이너 생성(게시 안 함, 24시간 뒤 자동 만료)"""
-    uid = os.environ["IG_USER_ID"]
-    me = call("GET", uid, fields="username")
-    print("계정 확인:", me.get("username"))
-    first = json.load(open(SCHEDULE, encoding="utf-8"))[0]
-    c = call("POST", f"{uid}/media", image_url=os.environ["IMAGE_BASE"] + images_of(first)[0], is_carousel_item="true")
-    wait_ready(c["id"])
-    print("이미지 업로드 확인: OK (게시하지 않음)")
+    """게시하지 않고 연결만 확인"""
+    if os.environ.get("IG_TOKEN"):
+        uid = os.environ["IG_USER_ID"]
+        me = call("GET", uid, fields="username")
+        print("인스타 계정 확인:", me.get("username"))
+        first = json.load(open(SCHEDULE, encoding="utf-8"))[0]
+        c = call("POST", f"{uid}/media", image_url=os.environ["IMAGE_BASE"] + images_of(first)[0], is_carousel_item="true")
+        wait_ready(c["id"])
+        print("인스타 이미지 업로드 확인: OK (게시하지 않음)")
+    if os.environ.get("THREADS_TOKEN"):
+        me = th_call("GET", "me", fields="id,username")
+        print("스레드 계정 확인:", me.get("username"))
+        first = json.load(open(SCHEDULE, encoding="utf-8"))[0]
+        c = th_call("POST", "me/threads", media_type="IMAGE",
+                    image_url=os.environ["IMAGE_BASE"] + images_of(first)[0], text="연결 점검")
+        th_wait_ready(c["id"])
+        print("스레드 이미지 업로드 확인: OK (게시하지 않음)")
+    else:
+        print("THREADS_TOKEN 없음: 스레드 건너뜀")
 
 
 def main():
@@ -82,21 +158,57 @@ def main():
     posted = json.load(open(POSTED, encoding="utf-8")) if os.path.exists(POSTED) else {}
     now = datetime.now(KST)
     dry = os.environ.get("DRY_RUN") == "1"
+    base = os.environ.get("IMAGE_BASE", "")
+    errors = []
+
+    def save():
+        json.dump(posted, open(POSTED, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+    # 1) 인스타그램: 한 번 실행에 1개만 (밀린 게 여러 개여도 몰아서 올리지 않음)
     due = [p for p in schedule
            if p["id"] not in posted and datetime.fromisoformat(p["publish_at"]) <= now]
     if not due:
-        print(f"{now:%m/%d %H:%M} 올릴 게시물 없음")
-        return
-    # 한 번 실행에 1개만 올린다 (밀린 게 여러 개여도 몰아서 올리지 않음)
-    post = sorted(due, key=lambda p: p["publish_at"])[0]
-    print(f"게시 대상: {post['id']} ({len(images_of(post))}장)")
-    if dry:
-        print(post["caption"])
-        return
-    media_id = publish(post, os.environ["IG_USER_ID"], os.environ["IMAGE_BASE"])
-    posted[post["id"]] = {"media_id": media_id, "posted_at": now.isoformat()}
-    json.dump(posted, open(POSTED, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    print(f"게시 완료: {post['id']} → {media_id}")
+        print(f"{now:%m/%d %H:%M} 인스타: 올릴 게시물 없음")
+    else:
+        post = sorted(due, key=lambda p: p["publish_at"])[0]
+        print(f"인스타 게시 대상: {post['id']} ({len(images_of(post))}장)")
+        if dry:
+            print(post["caption"])
+        else:
+            try:
+                media_id = publish(post, os.environ["IG_USER_ID"], base)
+                posted[post["id"]] = {"media_id": media_id, "posted_at": now.isoformat()}
+                save()
+                print(f"인스타 게시 완료: {post['id']} → {media_id}")
+            except Exception as e:
+                errors.append(f"인스타 {post['id']}: {e}")
+
+    # 2) 스레드: "threads" 가 있는 항목만, 한 번 실행에 1개만
+    if not os.environ.get("THREADS_TOKEN"):
+        print("스레드: THREADS_TOKEN 없음, 건너뜀")
+    else:
+        th_due = [p for p in schedule
+                  if p.get("threads") and f"{p['id']}@threads" not in posted
+                  and datetime.fromisoformat(p["threads"].get("publish_at", p["publish_at"])) <= now]
+        if not th_due:
+            print(f"{now:%m/%d %H:%M} 스레드: 올릴 글 없음")
+        else:
+            post = sorted(th_due, key=lambda p: p["threads"].get("publish_at", p["publish_at"]))[0]
+            print(f"스레드 게시 대상: {post['id']} (이미지 {len(th_images(post))}장)")
+            if dry:
+                print(post["threads"]["text"])
+            else:
+                try:
+                    media_id = th_publish(post, base)
+                    posted[f"{post['id']}@threads"] = {"media_id": media_id, "posted_at": now.isoformat()}
+                    save()
+                    print(f"스레드 게시 완료: {post['id']} → {media_id}")
+                    th_refresh()
+                except Exception as e:
+                    errors.append(f"스레드 {post['id']}: {e}")
+
+    if errors:
+        raise RuntimeError(" / ".join(errors))
 
 
 if __name__ == "__main__":
