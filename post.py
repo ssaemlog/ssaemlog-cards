@@ -9,9 +9,11 @@
   CHECK=1        게시 없이 연결만 점검
 
 스레드 글은 schedule.json 항목에 "threads" 를 넣으면 같이 올라간다.
-  "threads": {"text": "500자 이내 글", "images": [1]}
+  "threads": {"text": "500자 이내 글", "images": [1], "topic_tag": "필라테스 강사"}
   - images: 붙일 카드 번호(1부터). 생략하면 글만, 2장 이상이면 캐러셀
+  - topic_tag: 스레드 주제 태그 1개 (마침표·& 불가). 생략 가능
   - publish_at: 생략하면 인스타와 같은 시간
+  스레드에만 올릴 글은 항목에 "instagram": false 를 넣는다 (caption·images 없어도 됨)
   - 올린 기록은 posted.json 에 "<id>@threads" 로 남는다
 """
 import json, os, sys, time, urllib.parse, urllib.request
@@ -95,8 +97,11 @@ def publish(post, user_id, base):
 
 
 def th_images(post):
+    nums = post["threads"].get("images", [])
+    if not nums:
+        return []
     all_imgs = images_of(post)
-    return [all_imgs[n - 1] for n in post["threads"].get("images", []) if 1 <= n <= len(all_imgs)]
+    return [all_imgs[n - 1] for n in nums if 1 <= n <= len(all_imgs)]
 
 
 def th_publish(post, base):
@@ -105,16 +110,17 @@ def th_publish(post, base):
     if len(text) > 500:
         raise RuntimeError(f"스레드 글이 500자를 넘음 ({len(text)}자)")
     imgs = th_images(post)
+    extra = {"topic_tag": th["topic_tag"]} if th.get("topic_tag") else {}
     if not imgs:
-        c = th_call("POST", "me/threads", media_type="TEXT", text=text)
+        c = th_call("POST", "me/threads", media_type="TEXT", text=text, **extra)
     elif len(imgs) == 1:
-        c = th_call("POST", "me/threads", media_type="IMAGE", image_url=base + imgs[0], text=text)
+        c = th_call("POST", "me/threads", media_type="IMAGE", image_url=base + imgs[0], text=text, **extra)
     else:
         children = [th_call("POST", "me/threads", media_type="IMAGE", image_url=base + i,
                             is_carousel_item="true")["id"] for i in imgs]
         for ch in children:
             th_wait_ready(ch)
-        c = th_call("POST", "me/threads", media_type="CAROUSEL", children=",".join(children), text=text)
+        c = th_call("POST", "me/threads", media_type="CAROUSEL", children=",".join(children), text=text, **extra)
     th_wait_ready(c["id"])
     return th_call("POST", "me/threads_publish", creation_id=c["id"])["id"]
 
@@ -166,7 +172,8 @@ def main():
 
     # 1) 인스타그램: 한 번 실행에 1개만 (밀린 게 여러 개여도 몰아서 올리지 않음)
     due = [p for p in schedule
-           if p["id"] not in posted and datetime.fromisoformat(p["publish_at"]) <= now]
+           if p.get("instagram", True) and p["id"] not in posted
+           and datetime.fromisoformat(p["publish_at"]) <= now]
     if not due:
         print(f"{now:%m/%d %H:%M} 인스타: 올릴 게시물 없음")
     else:
