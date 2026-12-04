@@ -11,6 +11,7 @@
 스레드 글은 schedule.json 항목에 "threads" 를 넣으면 같이 올라간다.
   "threads": {"text": "500자 이내 글", "images": [1], "topic_tag": "필라테스 강사"}
   - images: 붙일 카드 번호(1부터). 생략하면 글만, 2장 이상이면 캐러셀
+    (카드로 그린 게시물의 1번은 스레드용 표지 cards/r/<id>_th.jpg 를 씀)
   - topic_tag: 스레드 주제 태그 1개 (마침표·& 불가). 생략 가능
   - publish_at: 생략하면 인스타와 같은 시간
   스레드에만 올릴 글은 항목에 "instagram": false 를 넣는다 (caption·images 없어도 됨)
@@ -101,7 +102,9 @@ def th_images(post):
     if not nums:
         return []
     all_imgs = images_of(post)
-    return [all_imgs[n - 1] for n in nums if 1 <= n <= len(all_imgs)]
+    # 카드로 그린 게시물의 표지(1장)는 쪽수·"넘겨보기" 없는 스레드용 표지(_th)로 대신
+    return [f"r/{post['id']}_th.jpg" if (n == 1 and post.get("slides")) else all_imgs[n - 1]
+            for n in nums if 1 <= n <= len(all_imgs)]
 
 
 def th_publish(post, base):
