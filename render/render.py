@@ -1,6 +1,7 @@
 """schedule.json 에서 slides(카드 문구)가 있는 게시물을 1080x1350 JPG 카드로 그린다.
 
 - 결과: cards/r/<게시물id>_NN.jpg  (이미 있으면 건너뜀)
+  + cards/r/<게시물id>_th.jpg : 스레드용 표지 (1장째, 쪽수·"넘겨보기" 없음)
 - 사진: slide 의 "photo": {"url": 직접 다운로드 URL, "credit": "작가 / 사이트"}
 - --check : 그릴 게 있으면 GITHUB_OUTPUT 에 need=1 (설치 단계 생략용)
 - --only <id> / --force : 미리보기·재렌더용
@@ -31,7 +32,8 @@ def todo(schedule, only=None, force=False):
             continue
         h = OUT / f"{p['id']}.hash"
         same = h.exists() and h.read_text().strip() == fingerprint(p)
-        if force or not same or not all((ROOT / "cards" / n).exists() for n in image_names(p)):
+        th = OUT / f"{p['id']}_th.jpg"
+        if force or not same or not th.exists() or not all((ROOT / "cards" / n).exists() for n in image_names(p)):
             res.append(p)
     return res
 
@@ -87,7 +89,7 @@ def fetch_photo(url, tmp):
     return f"data:{mime};base64," + base64.b64encode(data).decode()
 
 
-def card_html(s, idx, total, photo_uri=None):
+def card_html(s, idx, total, photo_uri=None, foot=True):
     kind = s.get("kind", "body")
     tag = html.escape(s.get("tag", ""))
     t = html.escape(s.get("title", ""))
@@ -112,8 +114,9 @@ def card_html(s, idx, total, photo_uri=None):
     else:
         inner = (f'<div class="tag">{tag}</div>' if tag else "") + f"<h1>{t}</h1>{a}{ps}"
     right = "넘겨보기 →" if idx < total else "댓글·DM 환영해요"
+    ft = f'<div class="foot"><span>{idx} / {total}</span><span>{right}</span></div>' if foot else ""
     return (f'<html><head><meta charset="utf-8"><style>{CSS}</style></head><body class="{kind}">'
-            f'<div class="wrap">{inner}</div><div class="foot"><span>{idx} / {total}</span><span>{right}</span></div></body></html>')
+            f'<div class="wrap">{inner}</div>{ft}</body></html>')
 
 
 async def render(posts, out_dir=OUT, chrome=None):
@@ -139,8 +142,15 @@ async def render(posts, out_dir=OUT, chrome=None):
                     target = out_dir / f"{p['id']}_{i:02d}.jpg"
                     await pg.screenshot(path=str(target), type="jpeg", quality=90)
                     print("렌더:", target.name)
+                    if i == 1:   # 스레드용 표지: 같은 카드에서 쪽수·"넘겨보기"만 뺀 것
+                        await pg.set_content(card_html(s, i, n, uri, foot=False), wait_until="load")
+                        await pg.wait_for_timeout(150)
+                        th = out_dir / f"{p['id']}_th.jpg"
+                        await pg.screenshot(path=str(th), type="jpeg", quality=90)
+                        print("렌더:", th.name)
                 for old in out_dir.glob(f"{p['id']}_*.jpg"):   # 장수가 줄었으면 남은 옛 파일 정리
-                    if int(old.stem.rsplit("_", 1)[1]) > n:
+                    suffix = old.stem.rsplit("_", 1)[1]
+                    if suffix.isdigit() and int(suffix) > n:
                         old.unlink()
                 (out_dir / f"{p['id']}.hash").write_text(fingerprint(p))
             await b.close()
