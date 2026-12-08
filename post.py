@@ -84,10 +84,15 @@ def images_of(post):
     return [f"r/{post['id']}_{i:02d}.jpg" for i in range(1, len(post["slides"]) + 1)]
 
 
+def url_of(base, img):
+    """이미지 공개 URL. 파일 이름의 한글을 %인코딩해야 메타 서버가 내려받음 (12/8 07번 게시 실패 원인)"""
+    return base + urllib.parse.quote(img)
+
+
 def publish(post, user_id, base):
     children = []
     for img in images_of(post):
-        c = call("POST", f"{user_id}/media", image_url=base + img, is_carousel_item="true")
+        c = call("POST", f"{user_id}/media", image_url=url_of(base, img), is_carousel_item="true")
         children.append(c["id"])
     for c in children:
         wait_ready(c)
@@ -117,9 +122,9 @@ def th_publish(post, base):
     if not imgs:
         c = th_call("POST", "me/threads", media_type="TEXT", text=text, **extra)
     elif len(imgs) == 1:
-        c = th_call("POST", "me/threads", media_type="IMAGE", image_url=base + imgs[0], text=text, **extra)
+        c = th_call("POST", "me/threads", media_type="IMAGE", image_url=url_of(base, imgs[0]), text=text, **extra)
     else:
-        children = [th_call("POST", "me/threads", media_type="IMAGE", image_url=base + i,
+        children = [th_call("POST", "me/threads", media_type="IMAGE", image_url=url_of(base, i),
                             is_carousel_item="true")["id"] for i in imgs]
         for ch in children:
             th_wait_ready(ch)
@@ -145,7 +150,7 @@ def check():
         me = call("GET", uid, fields="username")
         print("인스타 계정 확인:", me.get("username"))
         first = json.load(open(SCHEDULE, encoding="utf-8"))[0]
-        c = call("POST", f"{uid}/media", image_url=os.environ["IMAGE_BASE"] + images_of(first)[0], is_carousel_item="true")
+        c = call("POST", f"{uid}/media", image_url=url_of(os.environ["IMAGE_BASE"], images_of(first)[0]), is_carousel_item="true")
         wait_ready(c["id"])
         print("인스타 이미지 업로드 확인: OK (게시하지 않음)")
     if os.environ.get("THREADS_TOKEN"):
@@ -153,7 +158,7 @@ def check():
         print("스레드 계정 확인:", me.get("username"))
         first = json.load(open(SCHEDULE, encoding="utf-8"))[0]
         c = th_call("POST", "me/threads", media_type="IMAGE",
-                    image_url=os.environ["IMAGE_BASE"] + images_of(first)[0], text="연결 점검")
+                    image_url=url_of(os.environ["IMAGE_BASE"], images_of(first)[0]), text="연결 점검")
         th_wait_ready(c["id"])
         print("스레드 이미지 업로드 확인: OK (게시하지 않음)")
     else:
