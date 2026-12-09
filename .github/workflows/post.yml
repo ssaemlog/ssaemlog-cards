@@ -50,6 +50,7 @@ jobs:
           CHECK: ${{ github.event.inputs.check || '0' }}
         run: python3 post.py
       - name: 게시 기록 저장
+        if: always()   # 게시 단계가 오류로 끝나도 올라간 기록은 꼭 저장 (12/10 중복 게시 원인)
         run: |
           git config user.name "ig-bot"
           git config user.email "ig-bot@users.noreply.github.com"
