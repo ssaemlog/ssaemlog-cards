@@ -133,6 +133,28 @@ def th_publish(post, base):
     return th_call("POST", "me/threads_publish", creation_id=c["id"])["id"]
 
 
+def ig_already(uid, post):
+    """최근 인스타 게시물 중 같은 캡션이 있으면 그 id (오류 응답인데 실제로는 올라간 경우 대비, 12/10)"""
+    key = (post.get("caption") or "")[:40]
+    try:
+        data = call("GET", f"{uid}/media", fields="id,caption", limit="10").get("data", [])
+    except Exception as e:
+        print("인스타 최근 게시물 조회 실패:", e)
+        return None
+    return next((m["id"] for m in data if key and (m.get("caption") or "")[:40] == key), None)
+
+
+def th_already(post):
+    """최근 스레드 글 중 같은 글이 있으면 그 id"""
+    key = post["threads"]["text"][:40]
+    try:
+        data = th_call("GET", "me/threads", fields="id,text", limit="10").get("data", [])
+    except Exception as e:
+        print("스레드 최근 글 조회 실패:", e)
+        return None
+    return next((m["id"] for m in data if (m.get("text") or "")[:40] == key), None)
+
+
 def th_refresh():
     """장기 토큰은 60일 동안 안 쓰면 만료 → 게시할 때마다 연장 (실패해도 게시에는 영향 없음)"""
     try:
@@ -190,13 +212,23 @@ def main():
         if dry:
             print(post["caption"])
         else:
-            try:
-                media_id = publish(post, os.environ["IG_USER_ID"], base)
+            uid = os.environ["IG_USER_ID"]
+            media_id = ig_already(uid, post)
+            if media_id:
+                print(f"인스타: {post['id']} 은 이미 올라가 있음 → 기록만 함 ({media_id})")
+            else:
+                try:
+                    media_id = publish(post, uid, base)
+                    print(f"인스타 게시 완료: {post['id']} → {media_id}")
+                except Exception as e:
+                    media_id = ig_already(uid, post)
+                    if media_id:
+                        print(f"인스타 오류 응답이었지만 실제로 올라감 → 기록 ({media_id}): {e}")
+                    else:
+                        errors.append(f"인스타 {post['id']}: {e}")
+            if media_id:
                 posted[post["id"]] = {"media_id": media_id, "posted_at": now.isoformat()}
                 save()
-                print(f"인스타 게시 완료: {post['id']} → {media_id}")
-            except Exception as e:
-                errors.append(f"인스타 {post['id']}: {e}")
 
     # 2) 스레드: "threads" 가 있는 항목만, 한 번 실행에 1개만
     if not os.environ.get("THREADS_TOKEN"):
@@ -213,14 +245,23 @@ def main():
             if dry:
                 print(post["threads"]["text"])
             else:
-                try:
-                    media_id = th_publish(post, base)
+                media_id = th_already(post)
+                if media_id:
+                    print(f"스레드: {post['id']} 은 이미 올라가 있음 → 기록만 함 ({media_id})")
+                else:
+                    try:
+                        media_id = th_publish(post, base)
+                        print(f"스레드 게시 완료: {post['id']} → {media_id}")
+                        th_refresh()
+                    except Exception as e:
+                        media_id = th_already(post)
+                        if media_id:
+                            print(f"스레드 오류 응답이었지만 실제로 올라감 → 기록 ({media_id}): {e}")
+                        else:
+                            errors.append(f"스레드 {post['id']}: {e}")
+                if media_id:
                     posted[f"{post['id']}@threads"] = {"media_id": media_id, "posted_at": now.isoformat()}
                     save()
-                    print(f"스레드 게시 완료: {post['id']} → {media_id}")
-                    th_refresh()
-                except Exception as e:
-                    errors.append(f"스레드 {post['id']}: {e}")
 
     if errors:
         raise RuntimeError(" / ".join(errors))
