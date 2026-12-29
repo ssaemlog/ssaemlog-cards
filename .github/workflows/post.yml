@@ -14,12 +14,16 @@ on:
       check:
         description: "1이면 게시 없이 토큰·이미지 연결만 점검"
         default: "0"
+      retry:
+        description: "봇이 스스로 쓰는 값 (직접 실행할 때는 0 그대로, 깨우기 점검은 test)"
+        default: "0"
 permissions:
   contents: write
-concurrency: ig-post
+  actions: write   # 게시 시각에 스스로 다시 실행하기 위해 (alarm.py, 12/29)
 jobs:
   post:
     runs-on: ubuntu-latest
+    concurrency: ig-post   # 게시는 한 번에 하나만 (기다리는 작업은 제외)
     steps:
       - uses: actions/checkout@v4
       - name: 카드 렌더 필요한지 확인
@@ -56,3 +60,19 @@ jobs:
           git config user.email "ig-bot@users.noreply.github.com"
           git add posted.json
           git diff --cached --quiet || (git commit -m "게시 기록" && git pull --rebase && git push)
+  alarm:   # GitHub 예약 실행이 몇 시간씩 밀려도 제시간에 올리기 위해 (12/29)
+    name: 다음 게시까지 기다리기
+    needs: post
+    if: ${{ !cancelled() && github.event.inputs.dry_run != '1' && github.event.inputs.check != '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: 기다렸다가 봇 깨우기 (게시는 하지 않음)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_RESULT: ${{ needs.post.result }}
+          RETRY: ${{ github.event.inputs.retry || '0' }}
+        run: python3 -u alarm.py
