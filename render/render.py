@@ -1,11 +1,15 @@
 """schedule.json 에서 slides(카드 문구)가 있는 게시물을 1080x1350 JPG 카드로 그린다.
 
+- slide 에 "layout" 이 있으면 새 틀(desk.py + hand.py), 없으면 예전 틀(아래 CSS)로 그린다. 예전 게시물은 그대로 나온다.
+
 - 결과: cards/r/<게시물id>_NN.jpg  (이미 있으면 건너뜀)
   + cards/r/<게시물id>_th.jpg : 스레드용 표지 (1장째, 쪽수·"넘겨보기" 없음)
 - 사진: slide 의 "photo": {"url": 직접 다운로드 URL, "credit": "작가 / 사이트"}
 - --check : 그릴 게 있으면 GITHUB_OUTPUT 에 need=1 (설치 단계 생략용)
 - --only <id> / --force : 미리보기·재렌더용
+- 새 틀의 사진: "photo" 에 "rect"(원본에서 잘라 쓸 자리 x,y,w,h)와 "size"(받을 크기)를 적으면 그 부분만 받아 쓴다
 - 사진을 받을 수 없으면(미리보기 환경 등) art 가 있으면 일러스트, 없으면 '사진 자리' 상자로 그림
+- PHOTO_DIR : 인터넷이 막힌 곳에서 미리보기할 때 쓰는 사진 폴더 (photo.name 과 같은 이름의 파일을 씀)
 """
 import base64, hashlib, html, json, os, sys, asyncio, pathlib, urllib.request, tempfile
 
@@ -89,7 +93,50 @@ def fetch_photo(url, tmp):
     return f"data:{mime};base64," + base64.b64encode(data).decode()
 
 
-def card_html(s, idx, total, photo_uri=None, foot=True):
+PRETENDARD = "https://cdn.jsdelivr.net/npm/pretendard@1.3.9/dist/web/variable/woff2/PretendardVariable.woff2"
+
+
+def font_css(tmp):
+    """본문 글꼴(Pretendard, OFL). render/fonts 에 파일이 있으면 그것을, 없으면 내려받아 카드 안에 넣는다."""
+    path = ROOT / "render" / "fonts" / "PretendardVariable.woff2"
+    if not path.exists():
+        path = pathlib.Path(tmp) / "PretendardVariable.woff2"
+        for i in range(3):
+            try:
+                req = urllib.request.Request(PRETENDARD, headers={"User-Agent": "Mozilla/5.0 ssaemlog-cards"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    path.write_bytes(r.read())
+                break
+            except Exception as e:
+                print(f"경고: 글꼴 내려받기 실패 {i + 1}/3: {e}")
+        else:
+            return None
+    b64 = base64.b64encode(path.read_bytes()).decode()
+    return ("@font-face{font-family:'Pretendard Variable';font-weight:45 920;font-style:normal;"
+            f"src:url(data:font/woff2;base64,{b64}) format('woff2-variations')}}")
+
+
+def photo_uri(ph, tmp):
+    """사진 하나를 카드에 넣을 data URI 로."""
+    local = os.environ.get("PHOTO_DIR")
+    if local and ph.get("name"):
+        for ext in (".jpg", ".png"):
+            f = pathlib.Path(local) / (ph["name"] + ext)
+            if f.exists():
+                return f"data:image/{'png' if ext == '.png' else 'jpeg'};base64," + base64.b64encode(f.read_bytes()).decode()
+    url = ph.get("url")
+    if not url:
+        return None
+    if ph.get("rect"):
+        w, h = ph.get("size", [1080, 1350])
+        url = f"{url.split('?')[0]}?rect={ph['rect']}&w={w}&h={h}&fit=crop&q=90&fm=jpg"
+    return fetch_photo(url, tmp)
+
+
+def card_html(s, idx, total, photo_uri=None, foot=True, fonts=""):
+    if s.get("layout"):
+        import desk   # 새 틀 게시물에서만 부른다. 파일을 하나씩 올리는 동안에도 예전 게시물과 게시 봇은 그대로 돈다
+        return desk.card_html(s, idx, total, photo_uri, foot, fonts)
     kind = s.get("kind", "body")
     tag = html.escape(s.get("tag", ""))
     t = html.escape(s.get("title", ""))
@@ -128,31 +175,42 @@ async def render(posts, out_dir=OUT, chrome=None):
         async with async_playwright() as pw:
             b = await pw.chromium.launch(executable_path=chrome) if chrome else await pw.chromium.launch()
             pg = await b.new_page(viewport={"width": 1080, "height": 1350})
+            fonts = font_css(tmp) if any(s.get("layout") for p in posts for s in p["slides"]) else ""
+
+            async def shot(html_text, target):
+                await pg.set_content(html_text, wait_until="load")
+                await pg.evaluate("document.fonts.ready")
+                await pg.wait_for_timeout(150)
+                await pg.screenshot(path=str(target), type="jpeg", quality=92)
+                print("렌더:", target.name)
+
             for p in posts:
-                n = len(p["slides"])
+                if fonts is None and any(s.get("layout") for s in p["slides"]):   # 다른 글꼴로 그리면 줄이 틀어진다
+                    print(f"경고: 본문 글꼴을 받지 못해 {p['id']} 은 다음 실행에서 그립니다")
+                    continue
+                n, missing = len(p["slides"]), 0
                 for i, s in enumerate(p["slides"], 1):
                     uri = None
-                    if s.get("photo", {}).get("url"):
+                    if s.get("photo"):
                         try:
-                            uri = fetch_photo(s["photo"]["url"], tmp)
-                        except Exception as e:   # 사진을 못 받으면 멈추지 않고 일러스트(또는 글만)로 그림
-                            print(f"경고: 사진을 받지 못해 일러스트로 대체 ({p['id']} {i}장): {e}")
-                    await pg.set_content(card_html(s, i, n, uri), wait_until="load")
-                    await pg.wait_for_timeout(150)
-                    target = out_dir / f"{p['id']}_{i:02d}.jpg"
-                    await pg.screenshot(path=str(target), type="jpeg", quality=90)
-                    print("렌더:", target.name)
+                            uri = photo_uri(s["photo"], tmp)
+                            if uri is None and s.get("layout"):
+                                raise ValueError("photo.url 이 비어 있음")
+                        except Exception as e:   # 사진을 못 받으면 멈추지 않고 일러스트(또는 단색 배경)로 그림
+                            missing += bool(s.get("layout"))
+                            print(f"경고: 사진을 받지 못해 대체합니다 ({p['id']} {i}장): {e}")
+                    await shot(card_html(s, i, n, uri, fonts=fonts or ""), out_dir / f"{p['id']}_{i:02d}.jpg")
                     if i == 1:   # 스레드용 표지: 같은 카드에서 쪽수·"넘겨보기"만 뺀 것
-                        await pg.set_content(card_html(s, i, n, uri, foot=False), wait_until="load")
-                        await pg.wait_for_timeout(150)
-                        th = out_dir / f"{p['id']}_th.jpg"
-                        await pg.screenshot(path=str(th), type="jpeg", quality=90)
-                        print("렌더:", th.name)
+                        await shot(card_html(s, i, n, uri, foot=False, fonts=fonts or ""), out_dir / f"{p['id']}_th.jpg")
                 for old in out_dir.glob(f"{p['id']}_*.jpg"):   # 장수가 줄었으면 남은 옛 파일 정리
                     suffix = old.stem.rsplit("_", 1)[1]
                     if suffix.isdigit() and int(suffix) > n:
                         old.unlink()
-                (out_dir / f"{p['id']}.hash").write_text(fingerprint(p))
+                done = out_dir / f"{p['id']}.hash"
+                if missing:   # 새 틀은 사진이 있어야 완성: 완료 표시를 남기지 않아 다음 실행에서 다시 그린다
+                    done.unlink(missing_ok=True)
+                else:
+                    done.write_text(fingerprint(p))
             await b.close()
 
 
